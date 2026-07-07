@@ -3,6 +3,11 @@ import warnings
 import pandas as pd
 import numpy as np
 import pmdarima as pm
+import os
+os.environ["TF_USE_LEGACY_KERAS"] = "1"
+
+# Then your other imports...
+import tensorflow as tf
 
 warnings.filterwarnings("ignore")
 
@@ -14,6 +19,7 @@ from sklearn.preprocessing import MinMaxScaler
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense, Dropout
 from tensorflow.keras.callbacks import EarlyStopping
+from tensorflow.keras.optimizers import Adam
 
 
 # ---------------------------------------------------------
@@ -119,7 +125,7 @@ def fit_sarima(train_series, order, seasonal_order=(0, 0, 0, 0)):
     print(results.summary())
     return results
 
-def forecast_test_period(fitted_results, steps, index=None):
+def forecast_sarima_period(fitted_results, steps, index=None):
     forecast_obj = fitted_results.get_forecast(steps=steps)
     forecast_mean = forecast_obj.predicted_mean
     conf_int = forecast_obj.conf_int()
@@ -133,25 +139,12 @@ def forecast_test_period(fitted_results, steps, index=None):
     return forecast_df
 
 
+
 # ---------------------------------------------------------
 # 3. Implement LSTM Model
 # ---------------------------------------------------------
 
 def scale_data(train_series, test_series):
-   def scale_data(train_series, test_series):
-    """
-    Fit a MinMaxScaler on training data and transform both train and test.
-
-    Parameters
-    ----------
-    train_series : pd.Series or np.ndarray
-    test_series : pd.Series or np.ndarray
-
-    Returns
-    -------
-    train_scaled, test_scaled : np.ndarray
-    scaler : fitted MinMaxScaler (needed later to inverse-transform predictions)
-    """
     scaler = MinMaxScaler(feature_range=(0, 1))
 
     train_values = np.array(train_series).reshape(-1, 1)
@@ -270,7 +263,7 @@ def train_lstm_model(model, X_train, y_train, epochs=50, batch_size=32,
     return history
 
 #  Generate forecasts for the test period
-def forecast_test_period(model, train_scaled, test_scaled, window_size, scaler):
+def forecast_lstm_period(model, train_scaled, test_scaled, window_size, scaler):
     """
     Generate forecasts for every point in the test period.
 
@@ -472,6 +465,181 @@ def fit_arima(series, order):
     results = model.fit()
     print(results.summary())
     return results
+
+
+def build_lstm_model(window_size, n_units=50, n_lstm_layers=2,
+                      dropout_rate=0.2, learning_rate=0.001):
+    """
+    Build and compile an LSTM model based on given architecture/hyperparameters.
+
+    Parameters
+    ----------
+    window_size : int
+        Length of input sequences (timesteps).
+    n_units : int
+        Number of units per LSTM layer.
+    n_lstm_layers : int
+        Number of stacked LSTM layers.
+    dropout_rate : float
+        Dropout applied after each LSTM layer.
+    learning_rate : float
+        Learning rate for the Adam optimizer.
+
+    Returns
+    -------
+    model : compiled keras.Sequential model
+    """
+    model = Sequential()
+
+    for i in range(n_lstm_layers):
+        return_sequences = i < n_lstm_layers - 1
+        if i == 0:
+            model.add(LSTM(n_units, return_sequences=return_sequences,
+                            input_shape=(window_size, 1)))
+        else:
+            model.add(LSTM(n_units, return_sequences=return_sequences))
+        model.add(Dropout(dropout_rate))
+
+    model.add(Dense(25, activation="relu"))
+    model.add(Dense(1))
+
+    model.compile(optimizer=Adam(learning_rate=learning_rate),
+                  loss="mean_squared_error")
+
+    return model
+
+
+#  Run one experiment: train + validate a given config
+def run_experiment(X_train, y_train, X_val, y_val, config, epochs=50,
+                    batch_size=32, patience=5, verbose=0):
+    """
+    Train and evaluate a single LSTM configuration.
+
+    Parameters
+    ----------
+    X_train, y_train : np.ndarray
+        Training sequences and targets.
+    X_val, y_val : np.ndarray
+        Validation sequences and targets (used for early stopping & scoring).
+    config : dict
+        Architecture/hyperparameter config, e.g.:
+        {"n_units": 50, "n_lstm_layers": 2, "dropout_rate": 0.2,
+         "learning_rate": 0.001, "batch_size": 32}
+    epochs : int
+        Max training epochs.
+    batch_size : int
+        Overridden by config["batch_size"] if present.
+    patience : int
+        Early stopping patience.
+    verbose : int
+        Keras verbosity level.
+
+    Returns
+    -------
+    result : dict
+        Config plus resulting val_loss and trained model.
+    """
+    window_size = X_train.shape[1]
+    batch_size = config.get("batch_size", batch_size)
+
+    model = build_lstm_model(
+        window_size=window_size,
+        n_units=config.get("n_units", 50),
+        n_lstm_layers=config.get("n_lstm_layers", 2),
+        dropout_rate=config.get("dropout_rate", 0.2),
+        learning_rate=config.get("learning_rate", 0.001)
+    )
+
+    early_stop = EarlyStopping(monitor="val_loss", patience=patience,
+                                restore_best_weights=True)
+
+    history = model.fit(
+        X_train, y_train,
+        validation_data=(X_val, y_val),
+        epochs=epochs,
+        batch_size=batch_size,
+        callbacks=[early_stop],
+        verbose=verbose
+    )
+
+    best_val_loss = min(history.history["val_loss"])
+
+    result = {
+        **config,
+        "epochs_run": len(history.history["loss"]),
+        "val_loss": best_val_loss,
+        "model": model,
+        "history": history
+    }
+
+    return result
+
+
+# Grid search across multiple configs, return sorted comparison
+def grid_search_lstm(X_train, y_train, X_val, y_val, param_grid,
+                      epochs=50, patience=5, verbose=0):
+    """
+    Try all combinations in param_grid, run an experiment for each,
+    and return a comparison table sorted by validation loss.
+
+    Parameters
+    ----------
+    X_train, y_train, X_val, y_val : np.ndarray
+    param_grid : dict
+        Each key maps to a list of values to try, e.g.:
+        {
+            "n_units": [50, 100],
+            "n_lstm_layers": [1, 2],
+            "dropout_rate": [0.2],
+            "learning_rate": [0.001, 0.0005],
+            "batch_size": [16, 32]
+        }
+    epochs : int
+        Max epochs per experiment.
+    patience : int
+        Early stopping patience.
+    verbose : int
+        Keras verbosity level per run.
+
+    Returns
+    -------
+    results_df : pd.DataFrame
+        All tried configs with val_loss, sorted ascending (best first).
+    best_result : dict
+        Full result dict (including trained model) for the best config.
+    """
+    keys = list(param_grid.keys())
+    combinations = list(itertools.product(*param_grid.values()))
+
+    all_results = []
+    best_result = None
+    best_val_loss = np.inf
+
+    for combo in combinations:
+        config = dict(zip(keys, combo))
+        print(f"Running config: {config}")
+
+        result = run_experiment(
+            X_train, y_train, X_val, y_val,
+            config=config, epochs=epochs, patience=patience, verbose=verbose
+        )
+
+        all_results.append({k: v for k, v in result.items()
+                             if k not in ("model", "history")})
+
+        if result["val_loss"] < best_val_loss:
+            best_val_loss = result["val_loss"]
+            best_result = result
+
+        print(f"  -> val_loss: {result['val_loss']:.6f} "
+              f"(stopped at epoch {result['epochs_run']})\n")
+
+    results_df = pd.DataFrame(all_results).sort_values("val_loss").reset_index(drop=True)
+
+    print("Best config found:")
+    print(results_df.iloc[0])
+
+    return results_df, best_result
 
 # ---------------------------------------------------------
 # 5. Evaluate and Compare Models
